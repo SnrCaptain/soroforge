@@ -50,6 +50,17 @@ func parsePruneAge(raw string) (time.Duration, error) {
 	return 0, fmt.Errorf("invalid --older-than value %q: expected a positive duration (e.g. 90d or 2160h)", raw)
 }
 
+// validateHistoryFormat rejects a --format value the command cannot render, so
+// a typo such as "cvs" fails instead of silently printing the table.
+func validateHistoryFormat(format string) error {
+	switch format {
+	case "table", "csv", "json":
+		return nil
+	default:
+		return fmt.Errorf("invalid --format value %q: expected table, csv, or json", format)
+	}
+}
+
 func newHistoryCmd() *cobra.Command {
 	var (
 		failures bool
@@ -77,6 +88,9 @@ The subcommands move the whole history between databases:
   history import  load such a document into an empty (or, with --merge, existing) database`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHistoryFormat(format); err != nil {
+				return err
+			}
 			if limit < 0 {
 				return fmt.Errorf("invalid --limit value %d: must be positive", limit)
 			}
@@ -98,7 +112,14 @@ The subcommands move the whole history between databases:
 			}
 
 			if failures {
-				attempts, err := a.service.Failures(cmd.Context(), network, alias)
+				// Without --since the limit goes into the store query, so
+				// the newest N are read without loading the whole table.
+				// With --since the filter runs here, so read everything.
+				queryLimit := 0
+				if sinceTime.IsZero() {
+					queryLimit = limit
+				}
+				attempts, err := a.service.Failures(cmd.Context(), network, alias, queryLimit)
 				if err != nil {
 					return err
 				}
@@ -114,10 +135,14 @@ The subcommands move the whole history between databases:
 				if limit > 0 && len(attempts) > limit {
 					attempts = attempts[:limit]
 				}
-				if format == "csv" {
-					return printFailuresCSV(alias, network, attempts)
+				switch format {
+				case "csv":
+					return printFailuresCSV(cmd.OutOrStdout(), alias, network, attempts)
+				case "json":
+					return printFailuresJSON(cmd.OutOrStdout(), alias, network, attempts)
+				default:
+					return printFailures(cmd.OutOrStdout(), alias, network, attempts)
 				}
-				return printFailures(alias, network, attempts)
 			}
 
 			var deployments []store.Deployment
@@ -143,10 +168,14 @@ The subcommands move the whole history between databases:
 				deployments = deployments[:limit]
 			}
 
-			if format == "csv" {
-				return printHistoryCSV(alias, network, deployments)
+			switch format {
+			case "csv":
+				return printHistoryCSV(cmd.OutOrStdout(), alias, network, deployments)
+			case "json":
+				return printHistoryJSON(cmd.OutOrStdout(), alias, network, deployments)
+			default:
+				return printHistory(cmd.OutOrStdout(), alias, network, deployments)
 			}
-			return printHistory(alias, network, deployments)
 		},
 	}
 
@@ -243,7 +272,7 @@ where ` + "`soroforge history export > history.json`" + ` does the rest.`,
 			}
 
 			if outPath == "" {
-				if _, err := out().Write(data); err != nil {
+				if _, err := cmd.OutOrStdout().Write(data); err != nil {
 					return err
 				}
 				return nil
@@ -253,7 +282,7 @@ where ` + "`soroforge history export > history.json`" + ` does the rest.`,
 			if err := os.WriteFile(outPath, data, 0o644); err != nil { //nolint:gosec // G306: exported history holds only public data, see comment above
 				return fmt.Errorf("write history file: %w", err)
 			}
-			fmt.Fprintf(out(), "Exported %d contract(s) and %d deployment(s) to %s.\n",
+			fmt.Fprintf(cmd.OutOrStdout(), "Exported %d contract(s) and %d deployment(s) to %s.\n",
 				len(snap.Contracts), len(snap.Deployments), outPath)
 			return nil
 		},
@@ -297,7 +326,7 @@ the database disagree about an identity, guessing would corrupt one of them.`,
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(out(),
+			fmt.Fprintf(cmd.OutOrStdout(),
 				"Imported %d contract(s) and %d deployment(s) from %s (%d contract(s), %d deployment(s) already present, skipped).\n",
 				report.ContractsImported, report.DeploymentsImported, args[0],
 				report.ContractsSkipped, report.DeploymentsSkipped)

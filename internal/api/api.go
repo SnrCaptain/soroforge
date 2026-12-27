@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -125,6 +126,11 @@ type Options struct {
 	// DefaultJobRetention; tests shorten it.
 	JobRetention time.Duration
 
+	// DefaultNetwork is the network used when a request omits the network
+	// field. It lets async jobs lock on the same resolved network the service
+	// uses, so an omitted network and the default network name share a lock.
+	DefaultNetwork string
+
 	// MetricsEnabled exposes the authenticated Prometheus endpoint at /metrics.
 	// It is disabled by default.
 	MetricsEnabled bool
@@ -228,7 +234,7 @@ func NewRouter(opts Options) (http.Handler, error) {
 		svc:         opts.Service,
 		readiness:   opts.Readiness,
 		log:         log,
-		jobs:        newJobManager(opts.JobRetention, log),
+		jobs:        newJobManager(opts.JobRetention, log, opts.DefaultNetwork),
 		networksTTL: networksTTL,
 		now:         nowFn,
 	}
@@ -286,6 +292,9 @@ func NewRouter(opts Options) (http.Handler, error) {
 			// The headers the API actually uses: the bearer token and JSON
 			// request bodies. Everything else stays unallowed.
 			AllowedHeaders: []string{"Authorization", "Content-Type"},
+			// Expose Location (async 202 job URL) and Retry-After (429 backoff
+			// delay) so cross-origin browser dashboards can read them.
+			ExposedHeaders: []string{"Location", "Retry-After"},
 			MaxAge:         int(preflightMaxAge / time.Second),
 			// No AllowCredentials: the API authenticates with bearer tokens in
 			// a header, not cookies, so browsers need not attach credentials
@@ -303,8 +312,9 @@ func NewRouter(opts Options) (http.Handler, error) {
 // name is enough to answer "who deployed this" without the value appearing
 // anywhere.
 //
-// Requests to /health are logged at debug level so that a liveness probe
-// polling every second cannot bury real traffic.
+// Requests to /health, and successful requests to /ready, are logged at debug
+// level so that probes polling every few seconds cannot bury real traffic. A
+// failed readiness check stays at info: it is the line an operator looks for.
 func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -334,11 +344,24 @@ func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
 			}
 
 			level := slog.LevelInfo
-			if pattern == "/health" {
+			if isProbe(pattern, status) {
 				level = slog.LevelDebug
 			}
 			log.LogAttrs(r.Context(), level, "http request", attrs...)
 		})
+	}
+}
+
+// isProbe reports whether a request is routine probe traffic: any liveness
+// check, or a readiness check that succeeded.
+func isProbe(pattern string, status int) bool {
+	switch pattern {
+	case "/health":
+		return true
+	case "/ready":
+		return status < http.StatusBadRequest
+	default:
+		return false
 	}
 }
 
@@ -405,6 +428,25 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, errorResponse{Error: message})
 }
 
+// writeServiceError writes the response for an operation that failed.
+//
+// A client error (4xx) keeps its message because it tells the caller what to
+// fix. A server error (5xx) can contain database or RPC details, so the client
+// gets only a generic message with the request ID while the full error goes to
+// the log under the same ID.
+func (h *handlers) writeServiceError(w http.ResponseWriter, r *http.Request, op string, status int, err error, attrs ...any) {
+	if status < http.StatusInternalServerError {
+		writeError(w, status, err.Error())
+		return
+	}
+	reqID := middleware.GetReqID(r.Context())
+	args := make([]any, 0, 4+len(attrs))
+	args = append(args, "request_id", reqID, "error", err)
+	args = append(args, attrs...)
+	h.log.Error(op, args...)
+	writeError(w, status, fmt.Sprintf("internal server error (request id: %s)", reqID))
+}
+
 // decodeBody caps the request body and decodes it as JSON.
 //
 // The cap is applied before json.NewDecoder reads anything, so an oversized
@@ -417,11 +459,20 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dest any) error {
 
 // decodeJSON reads a request body, rejecting unknown fields so that a
 // misspelled key is a clear 400 rather than a silently ignored option — the
-// same reasoning as KnownFields in the config loader.
+// same reasoning as KnownFields in the config loader. It also requires EOF after
+// the first value, so concatenated objects are rejected instead of silently
+// dropping everything after the first.
 func decodeJSON(r *http.Request, dest any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dest); err != nil {
+		return fmt.Errorf("invalid request body: %w", err)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return fmt.Errorf("invalid request body: unexpected data after JSON value")
+		}
 		return fmt.Errorf("invalid request body: %w", err)
 	}
 	return nil

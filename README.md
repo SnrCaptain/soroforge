@@ -292,6 +292,17 @@ A dry run doesn't need `DATABASE_URL`, so it doubles as a config check.
 ./bin/soroforge status counter
 ```
 
+**Copy-paste example.** With `SOROFORGE_SECRET_KEY` set to a funded testnet
+deployer key, this runs the whole flow against a local SQLite database:
+
+```bash
+export DATABASE_URL="sqlite:///soroforge.db"
+./bin/soroforge migrate up
+./bin/soroforge fund --network testnet
+./bin/soroforge deploy counter --network testnet --notes "v1.0.0"
+./bin/soroforge history counter --network testnet --format json
+```
+
 ---
 
 ## Configuration reference
@@ -362,7 +373,9 @@ networks:
 
 To see what SoroForge actually resolved — file, environment and flags merged —
 run `soroforge config show`. It needs neither Postgres nor a signing key, prints
-contract WASM paths resolved to absolute paths, and reports secrets only as
+network settings (`rpc_url`, `sorovault_url`, `friendbot_url`, `protected`),
+contract settings (resolved `wasm` paths, `asset`, `upgrade_fn`, `init_fn`,
+`build_command`, `constructor_args`, `salt`), and reports secrets only as
 `(set)` or `(unset)`. `--json` emits the same view for scripts.
 
 There is **no public SDF-hosted mainnet RPC**. Point `mainnet` at a provider you
@@ -568,7 +581,7 @@ soroforge deploy --network testnet --contract counter
 | `SOROFORGE_TLS_CERT` / `SOROFORGE_TLS_KEY` | PEM certificate and matching private-key paths; must be set together. |
 | `SOROFORGE_API_RATE_LIMIT` | Sustained per-client API rate (default `10` requests/second; `0` disables). |
 | `SOROFORGE_API_RATE_BURST` | Per-client burst (default `20`). |
-| `SOROFORGE_API_TRUST_PROXY` | Set to `true` to use `X-Forwarded-For` for client IPs; only for a trusted proxy. |
+| `SOROFORGE_API_TRUST_PROXY` | Set to `true` to use the right-most valid `X-Forwarded-For` IP for client rate limiting; only for a single trusted reverse proxy. |
 | `SOROFORGE_LOG_FORMAT` | `text` (default) or `json`; same as `--log-format`. |
 | `SOROFORGE_CONFIG` | Config file path (default `./soroforge.yaml`). |
 | `TEST_DATABASE_URL` | Enables Postgres integration tests. |
@@ -611,7 +624,8 @@ soroforge status --network testnet
 
 Global flags: `--config/-c`, `--network/-n`, `--log-level`, `--log-format`,
 `--json`. Output goes to stdout and logs to stderr, so `--json` output stays
-pipeable.
+pipeable. When a contract has a `build_command`, both output streams from
+that command go to stderr, even if the build fails.
 
 `--log-format text|json` (default `text`, or `$SOROFORGE_LOG_FORMAT`) selects
 the slog handler. JSON mode writes one JSON object per line, for CI and log
@@ -913,20 +927,40 @@ A valid token that lacks the required scope gets **403 Forbidden**, not 401:
 the credential is real, the operation simply isn't permitted. A missing or
 unknown token is **401 Unauthorized**.
 
+Example: a read token for a dashboard and a write token for CI, on one server.
+
+```bash
+export DASHBOARD_TOKEN=$(openssl rand -hex 32)
+export CI_TOKEN=$(openssl rand -hex 32)
+export SOROFORGE_API_TOKENS="dashboard:read:$DASHBOARD_TOKEN,ci:write:$CI_TOKEN"
+soroforge serve
+
+# 200: the read token can list tracked contracts.
+curl -s http://localhost:8080/v1/contracts \
+  -H "Authorization: Bearer $DASHBOARD_TOKEN"
+
+# 403: the same token cannot call a write route.
+curl -s -X POST http://localhost:8080/v1/deploy \
+  -H "Authorization: Bearer $DASHBOARD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"alias":"counter","network":"testnet","dry_run":true}'
+```
+
 The API binds to loopback by default. To serve TLS directly, configure both
 `SOROFORGE_TLS_CERT` and `SOROFORGE_TLS_KEY` (or pass `--tls-cert` and
 `--tls-key`). Configuring only one is an error; TLS uses a minimum version of
 1.2. Serving plaintext on a non-loopback address logs a warning.
 
-Requests to authenticated routes (`/v1` and `/metrics`) are limited per client
-to 10 requests per second with a burst of 20 by default, enforced ahead of
-authentication so failed token attempts also count toward the limit. Public
-probes (`/health`, `/ready`, `/openapi.json`) are not rate-limited. Set
-`SOROFORGE_API_RATE_LIMIT=0` to disable the limit, or adjust
-`SOROFORGE_API_RATE_BURST`; rejected requests receive `429` and `Retry-After`.
-The client IP comes from the connection by default.
-`SOROFORGE_API_TRUST_PROXY=true` opts into the first `X-Forwarded-For` address
-and must only be used when a trusted reverse proxy is the sole entry point.
+Requests to `/v1` are limited per client to 10 requests per second with a burst
+of 20 by default. Set `SOROFORGE_API_RATE_LIMIT=0` to disable the limit, or
+adjust `SOROFORGE_API_RATE_BURST`; rejected requests receive `429` and
+`Retry-After`. The client IP comes from the connection by default.
+`SOROFORGE_API_TRUST_PROXY=true` opts into using the right-most valid
+`X-Forwarded-For` IP (falling back to the connection's remote address if
+missing or invalid) and must only be used when a single trusted reverse proxy
+appending the header is the sole entry point. Deployments behind multiple
+proxies need further configuration (such as a trusted hop count or proxy CIDR
+list) in a follow-up.
 
 Prometheus metrics are off by default. Start the server with
 `soroforge serve --metrics` or set `SOROFORGE_API_METRICS=true` to expose
@@ -993,8 +1027,22 @@ A Helm chart for deploying `soroforge serve` is provided under [`deploy/helm/sor
 - Configures `/health` (liveness) and `/ready` (readiness) probes.
 
 ```bash
+# Create the Secret the chart reads credentials from. Point DATABASE_URL at a
+# Postgres database the cluster can reach.
+kubectl create secret generic soroforge-secrets \
+  --from-literal=DATABASE_URL="postgres://soroforge:soroforge@postgres:5432/soroforge?sslmode=disable" \
+  --from-literal=SOROFORGE_SECRET_KEY="S..." \
+  --from-literal=SOROFORGE_API_TOKEN="$(openssl rand -hex 32)"
+
+# Install the chart with a released image.
 helm install soroforge deploy/helm/soroforge \
-  --set secrets.existingSecret=soroforge-secrets
+  --set secrets.existingSecret=soroforge-secrets \
+  --set image.repository=ghcr.io/soroworks/soroforge \
+  --set image.tag=0.2.0
+
+# Port-forward the Service and check that the API is healthy.
+kubectl port-forward svc/soroforge 8080:8080 &
+curl -fsS http://127.0.0.1:8080/health
 ```
 
 ### Async jobs
@@ -1018,12 +1066,20 @@ curl -X POST 'http://localhost:8080/v1/deploy?async=true' \
 `failed`. On success, `result` is the identical body the synchronous endpoint
 returns; on failure, `error` carries the message instead.
 
-Operations on a contract (`deploy`, `upgrade`, and `track`) run one at a time
-**per alias**, across both synchronous and asynchronous requests, so two
-operations on one contract cannot race each other. A second async job for the
-same alias stays `queued` until the in-flight operation finishes, and a
-concurrent synchronous request waits until the alias is free (honouring request
-cancellation and timeouts). Operations on different aliases run concurrently.
+Poll the job until it reaches a terminal state:
+
+```bash
+curl -s 'http://localhost:8080/v1/jobs/6f1c...' \
+  -H "Authorization: Bearer $SOROFORGE_API_TOKEN"
+
+# {"id":"6f1c...","state":"succeeded","alias":"counter","network":"testnet","result":{...}}
+# On failure: {"id":"6f1c...","state":"failed","error":"..."}
+```
+
+Jobs run one at a time **per alias**, across both deploy and upgrade, so two
+operations on one contract cannot race each other. A second job for the same
+alias stays `queued` until the first finishes. Jobs for different aliases run
+concurrently. Synchronous requests are unchanged and are not queued.
 
 Job state is **in memory**: a job survives the request that created it, but not
 a SoroForge restart. Finished jobs are kept for 10 minutes, then `404`. What
@@ -1054,6 +1110,16 @@ both directories are embedded in the binary. A parity test
 or index sets ever diverge, because a schema that drifts between backends means
 an export→import round trip that silently loses data.
 
+```bash
+# SQLite (single file, no server required)
+export DATABASE_URL="sqlite:///soroforge.db"
+soroforge migrate up
+
+# Postgres (team or multi-machine deployment)
+export DATABASE_URL="postgres://soroforge:soroforge@localhost:5432/soroforge?sslmode=disable"
+soroforge migrate up
+```
+
 **When to choose which:** use SQLite when you are one developer or one CI job —
 it removes the Docker prerequisite entirely (`go test ./...` already runs the
 SQLite suite with no external dependency). Use Postgres when multiple people or
@@ -1071,6 +1137,15 @@ export DATABASE_URL="sqlite:///./soroforge.db"
 ./bin/soroforge list   # should succeed with an empty history
 ```
 
+
+**Example: set up Postgres for a team or `serve`**
+
+```bash
+docker compose up -d
+export DATABASE_URL="postgres://user:pass@localhost:5432/soroforge"
+./bin/soroforge migrate up
+./bin/soroforge list   # should succeed with an empty history
+```
 
 To move history between backends, use `soroforge history export` on one and
 `soroforge history import` on the other — ids and timestamps carry through.

@@ -117,7 +117,7 @@ refuses rather than hanging. --dry-run never prompts.`,
 					DryRun:  dryRun,
 				})
 				if results != nil {
-					if err := printDeployAll(results); err != nil {
+					if err := printDeployAll(cmd.OutOrStdout(), results); err != nil {
 						return err
 					}
 				}
@@ -165,7 +165,7 @@ refuses rather than hanging. --dry-run never prompts.`,
 			if err != nil {
 				return err
 			}
-			return printDeployResult(result)
+			return printDeployResult(cmd.OutOrStdout(), result)
 		},
 	}
 
@@ -201,7 +201,9 @@ func runBuild(cmd *cobra.Command, dir, alias, command string) error {
 	}
 	c := exec.CommandContext(cmd.Context(), "sh", "-c", command) //nolint:gosec // G204: running the configured build command is the feature
 	c.Dir = dir
-	c.Stdout, c.Stderr = cmd.OutOrStdout(), cmd.ErrOrStderr()
+	// Reserve stdout for the deploy result, including --json.
+	log := cmd.ErrOrStderr()
+	c.Stdout, c.Stderr = log, log
 	if err := c.Run(); err != nil {
 		return fmt.Errorf("build %s: %w", alias, err)
 	}
