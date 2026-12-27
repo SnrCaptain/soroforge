@@ -39,15 +39,21 @@ func gitMetadata(dir, override string) (string, bool) {
 
 // resolveContractRefs recursively resolves "contract" type arguments in the
 // given list by looking up the referenced contract's tracked address in the
-// store. It modifies the args in place. The inRunDeployments map provides
-// contract IDs for contracts deployed earlier in the same run (for dry runs).
-func (s *Service) resolveContractRefs(ctx context.Context, network string, args []config.Arg, inRunDeployments map[string]string) error {
-	for i := range args {
-		if err := s.resolveContractRefInArg(ctx, network, &args[i], inRunDeployments); err != nil {
-			return err
+// store, returning a new slice without mutating args. The inRunDeployments map
+// provides contract IDs for contracts deployed earlier in the same run (for dry
+// runs).
+func (s *Service) resolveContractRefs(ctx context.Context, network string, args []config.Arg, inRunDeployments map[string]string) ([]config.Arg, error) {
+	if len(args) == 0 {
+		return args, nil
+	}
+	resolved := make([]config.Arg, len(args))
+	copy(resolved, args)
+	for i := range resolved {
+		if err := s.resolveContractRefInArg(ctx, network, &resolved[i], inRunDeployments); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return resolved, nil
 }
 
 func (s *Service) resolveContractRefInArg(ctx context.Context, network string, arg *config.Arg, inRunDeployments map[string]string) error {
@@ -305,10 +311,11 @@ func (s *Service) Deploy(ctx context.Context, req DeployRequest) (_ *DeployResul
 		contractArgs = req.ConstructorArgs
 	}
 	// Resolve any contract references in the constructor arguments.
-	if err := s.resolveContractRefs(ctx, r.NetworkName, contractArgs, nil); err != nil {
+	resolvedArgs, err := s.resolveContractRefs(ctx, r.NetworkName, contractArgs, nil)
+	if err != nil {
 		return nil, fmt.Errorf("resolve contract references for %s: %w", r.Alias, err)
 	}
-	args, err := config.ArgsToScVals(contractArgs)
+	args, err := config.ArgsToScVals(resolvedArgs)
 	if err != nil {
 		return nil, fmt.Errorf("constructor args for %s: %w", r.Alias, err)
 	}
@@ -418,7 +425,7 @@ func (s *Service) Deploy(ctx context.Context, req DeployRequest) (_ *DeployResul
 			} else {
 				failNotes = "uninitialised"
 			}
-			_, _ = s.record(ctx, store.Deployment{
+			_, recordErr := s.record(ctx, store.Deployment{
 				Alias:          r.Alias,
 				Network:        r.NetworkName,
 				ContractID:     contractID,
@@ -434,7 +441,11 @@ func (s *Service) Deploy(ctx context.Context, req DeployRequest) (_ *DeployResul
 				FeeCharged:     create.FeeCharged,
 				CIRunURL:       ciRunURL(),
 			})
-			return result, fmt.Errorf("contract %s is deployed at %s but uninitialised: %w", r.Alias, contractID, err)
+			initErr := fmt.Errorf("contract %s is deployed at %s but uninitialised: %w", r.Alias, contractID, err)
+			if recordErr != nil {
+				return result, errors.Join(initErr, recordErr)
+			}
+			return result, initErr
 		}
 		result.InitTxHash = initTx.Hash
 		log.Info("contract initialized", "contract_id", contractID, "init_fn", r.Contract.InitFunc, "tx_hash", initTx.Hash)
@@ -502,6 +513,18 @@ type DeployAllRequest struct {
 	// DryRun assembles and simulates every deploy but submits and records
 	// nothing.
 	DryRun bool `json:"dry_run,omitempty"`
+
+	// GitCommit overrides automatic commit detection for every deployment in
+	// the run.
+	GitCommit string `json:"git_commit,omitempty"`
+
+	// RequireSpec turns a missing contractspecv0 section from a warning into
+	// an error for every deployment in the run.
+	RequireSpec bool `json:"require_spec,omitempty"`
+
+	// ExtendTTL extends each newly deployed contract's TTLs to the network's
+	// maximum after confirmation.
+	ExtendTTL bool `json:"extend_ttl,omitempty"`
 }
 
 // Statuses reported for each contract in a DeployAll run.
@@ -595,6 +618,9 @@ func (s *Service) DeployAll(ctx context.Context, req DeployAllRequest) ([]Deploy
 			Network:          name,
 			Notes:            req.Notes,
 			DryRun:           req.DryRun,
+			GitCommit:        req.GitCommit,
+			RequireSpec:      req.RequireSpec,
+			ExtendTTL:        req.ExtendTTL,
 			Actor:            "cli",
 			InRunDeployments: deployedInRun,
 		})
@@ -769,6 +795,7 @@ func (s *Service) deploySAC(
 
 	alreadyDeployed := len(entries) > 0
 
+	var feeCharged *int64
 	if !alreadyDeployed {
 		createOp := stellar.CreateSacOp(asset, signer.Address())
 		create, err := s.runTransaction(ctx, r, createOp, "create", req.DryRun)
@@ -778,6 +805,7 @@ func (s *Service) deploySAC(
 		result.CreateTxHash = create.Hash
 		result.CreateEnvelopeXDR = create.EnvelopeXDR
 		result.Ledger = create.Ledger
+		feeCharged = create.FeeCharged
 	}
 
 	if req.DryRun {
@@ -796,6 +824,8 @@ func (s *Service) deploySAC(
 		notes = notes + "; " + req.Notes
 	}
 
+	gitCommit, dirty := gitMetadata(s.cfg.Dir(), req.GitCommit)
+
 	deployment, err := s.record(ctx, store.Deployment{
 		Alias:          r.Alias,
 		Network:        r.NetworkName,
@@ -807,6 +837,10 @@ func (s *Service) deploySAC(
 		TxHash:         result.CreateTxHash,
 		Ledger:         result.Ledger,
 		Notes:          notes,
+		GitCommit:      gitCommit,
+		Dirty:          dirty,
+		FeeCharged:     feeCharged,
+		CIRunURL:       ciRunURL(),
 	})
 	if err != nil {
 		return nil, err
@@ -880,8 +914,15 @@ func (s *Service) computeDeployOrder(ctx context.Context, network string, contra
 	}
 
 	if len(result) != len(contracts) {
-		// Cycle detected.
-		return nil, fmt.Errorf("dependency cycle detected among contracts: %v", contracts)
+		// Cycle detected: report only the aliases that could not be ordered, sorted.
+		var cyclic []string
+		for alias, deg := range inDegree {
+			if deg > 0 {
+				cyclic = append(cyclic, alias)
+			}
+		}
+		sort.Strings(cyclic)
+		return nil, fmt.Errorf("dependency cycle detected among contracts: %s", strings.Join(cyclic, ", "))
 	}
 
 	return result, nil
@@ -891,16 +932,17 @@ func (s *Service) computeDeployOrder(ctx context.Context, network string, contra
 func (s *Service) extractContractRefs(args []config.Arg) []string {
 	var refs []string
 	for _, arg := range args {
-		if strings.ToLower(strings.TrimSpace(arg.Type)) == config.ArgContract {
+		switch strings.ToLower(strings.TrimSpace(arg.Type)) {
+		case config.ArgContract:
 			if arg.ContractRef != "" {
 				refs = append(refs, arg.ContractRef)
 			}
-		} else if arg.Type == config.ArgVec {
+		case config.ArgVec:
 			var items []config.Arg
 			if err := arg.Value.Decode(&items); err == nil {
 				refs = append(refs, s.extractContractRefs(items)...)
 			}
-		} else if arg.Type == config.ArgMap {
+		case config.ArgMap:
 			var entries []config.MapEntry
 			if err := arg.Value.Decode(&entries); err == nil {
 				for _, entry := range entries {

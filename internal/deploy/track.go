@@ -112,7 +112,7 @@ func (s *Service) Track(ctx context.Context, req TrackRequest) (*TrackResult, er
 		ContractURL: r.Network.ContractExplorerURL(req.ContractID),
 		WasmHash:    wasmHashHex,
 		Deployer:    signer.Address(),
-		DryRun:      false,
+		DryRun:      req.DryRun,
 	}
 
 	if req.DryRun {
@@ -147,18 +147,6 @@ func (s *Service) Track(ctx context.Context, req TrackRequest) (*TrackResult, er
 		return nil, err
 	}
 	result.Deployment = deployment
-
-	// Update the contract's current state.
-	if _, err := s.store.UpsertContract(ctx, store.Contract{
-		Alias:           req.Alias,
-		Network:         r.NetworkName,
-		ContractID:      req.ContractID,
-		CurrentWasmHash: wasmHashHex,
-	}); err != nil {
-		return nil, fmt.Errorf(
-			"contract %s is tracked on %s (%s) but updating its current state failed: %w",
-			req.Alias, r.NetworkName, req.ContractID, err)
-	}
 
 	// Register with SoroVault if configured.
 	result.Catalog = s.publish(ctx, r, req.ContractID, log)
